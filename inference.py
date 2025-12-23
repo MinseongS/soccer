@@ -14,7 +14,16 @@ from train import (
     load_all_episodes,
     load_vocab_info,
     load_match_info,
-    MATCH_INFO_PATH
+    load_global_stats,
+    get_player_stats_features,
+    get_team_stats_features,
+    get_action_stats_features,
+    get_zone_stats_features,
+    get_game_stats_features,
+    get_game_cumulative_stats,
+    get_ingame_stats_features,
+    MATCH_INFO_PATH,
+    GLOBAL_STATS_PATH
 )
 
 # 하이퍼파라미터 (train.py와 동일하게)
@@ -33,7 +42,7 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 print("Using device:", DEVICE)
 
 
-def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
+def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None, global_stats=None):
     """
     테스트 에피소드 CSV 파일을 읽어서 각 이벤트 단위로 변환
     test 데이터에는 end_x, end_y가 있지만 마지막 이벤트의 end_x, end_y는 예측해야 함
@@ -49,6 +58,9 @@ def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
     
     # 파일 경로에서 game_id 추출 (예: data/test/126283/126283_1.csv -> 126283)
     game_id = int(os.path.basename(os.path.dirname(filepath)))
+    
+    # game_episode 추출 (예: "126283_1")
+    game_episode = df['game_episode'].iloc[0] if 'game_episode' in df.columns else None
     
     # match_info에서 해당 game_id의 정보 가져오기
     if match_info_dict is not None and game_id in match_info_dict:
@@ -226,6 +238,157 @@ def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
         if len(prev_angles) > 1:
             direction_consistency[i] = 1.0 - min(np.std(prev_angles), 1.0)
     
+    # ========== 추가 시계열 패턴 피처 ==========
+    # 최근 5개 이벤트의 통계
+    window_size = 5
+    recent_avg_x = np.zeros(len(df))
+    recent_avg_y = np.zeros(len(df))
+    recent_avg_speed = np.zeros(len(df))
+    recent_avg_distance = np.zeros(len(df))
+    recent_team_switch_count = np.zeros(len(df))  # 최근 5개 중 팀 전환 횟수
+    recent_pass_ratio = np.zeros(len(df))  # 최근 5개 중 패스 비율
+    recent_offensive_ratio = np.zeros(len(df))  # 최근 5개 중 공격 영역 비율
+    
+    for i in range(len(df)):
+        start_idx = max(0, i - window_size)
+        window_events = df.iloc[start_idx:i+1] if i > 0 else df.iloc[i:i+1]
+        
+        if len(window_events) > 0:
+            # NaN 체크 및 대체
+            start_x_vals = window_events['start_x'].values
+            start_y_vals = window_events['start_y'].values
+            start_x_vals = np.where(np.isnan(start_x_vals), 0.0, start_x_vals)
+            start_y_vals = np.where(np.isnan(start_y_vals), 0.0, start_y_vals)
+            
+            recent_avg_x[i] = np.mean(start_x_vals) / 105.0
+            recent_avg_y[i] = np.mean(start_y_vals) / 68.0
+            
+            # NaN 체크
+            if np.isnan(recent_avg_x[i]) or np.isinf(recent_avg_x[i]):
+                recent_avg_x[i] = 0.5
+            if np.isnan(recent_avg_y[i]) or np.isinf(recent_avg_y[i]):
+                recent_avg_y[i] = 0.5
+            
+            # 속도 계산 (거리/시간)
+            if len(window_events) > 1:
+                # NaN 체크 및 대체
+                end_x_vals = window_events['end_x'].values
+                end_y_vals = window_events['end_y'].values
+                start_x_vals = window_events['start_x'].values
+                start_y_vals = window_events['start_y'].values
+                
+                end_x_vals = np.where(np.isnan(end_x_vals), start_x_vals, end_x_vals)
+                end_y_vals = np.where(np.isnan(end_y_vals), start_y_vals, end_y_vals)
+                start_x_vals = np.where(np.isnan(start_x_vals), 0.0, start_x_vals)
+                start_y_vals = np.where(np.isnan(start_y_vals), 0.0, start_y_vals)
+                
+                window_distances = np.sqrt(
+                    (end_x_vals - start_x_vals)**2 +
+                    (end_y_vals - start_y_vals)**2
+                )
+                window_distances = np.where(np.isnan(window_distances), 0.0, window_distances)
+                
+                window_times = window_events['time_seconds'].values
+                window_times = np.where(np.isnan(window_times), 0.0, window_times)
+                window_dt = np.diff(window_times)
+                window_dt = np.where(window_dt > 0, window_dt, 1e-8)
+                window_speeds = window_distances[:-1] / window_dt
+                window_speeds = np.where(np.isnan(window_speeds) | np.isinf(window_speeds), 0.0, window_speeds)
+                if len(window_speeds) > 0:
+                    avg_speed = np.mean(window_speeds)
+                    recent_avg_speed[i] = (avg_speed / 10.0) if not np.isnan(avg_speed) and not np.isinf(avg_speed) else 0.0
+                else:
+                    recent_avg_speed[i] = 0.0
+                
+                if len(window_distances) > 0:
+                    avg_dist = np.mean(window_distances)
+                    recent_avg_distance[i] = (avg_dist / 105.0) if not np.isnan(avg_dist) and not np.isinf(avg_dist) else 0.0
+                else:
+                    recent_avg_distance[i] = 0.0
+            else:
+                recent_avg_speed[i] = 0.0
+                recent_avg_distance[i] = 0.0
+            
+            # 팀 전환 횟수
+            if len(window_events) > 1:
+                team_changes = (window_events['team_id'].values[1:] != window_events['team_id'].values[:-1]).sum()
+                recent_team_switch_count[i] = team_changes / max(min(window_size, len(window_events)), 1.0)
+                if np.isnan(recent_team_switch_count[i]) or np.isinf(recent_team_switch_count[i]):
+                    recent_team_switch_count[i] = 0.0
+            else:
+                recent_team_switch_count[i] = 0.0
+            
+            # 패스 비율
+            if len(window_events) > 0:
+                pass_count = (window_events['type_name'].isin(['Pass', 'Pass_Freekick', 'Cross'])).sum()
+                recent_pass_ratio[i] = pass_count / max(len(window_events), 1.0)
+                if np.isnan(recent_pass_ratio[i]) or np.isinf(recent_pass_ratio[i]):
+                    recent_pass_ratio[i] = 0.0
+            else:
+                recent_pass_ratio[i] = 0.0
+            
+            # 공격 영역 비율 (공격 반쪽)
+            if i > 0:
+                window_attacking = is_attacking_half[start_idx:i+1]
+                if len(window_attacking) > 0:
+                    recent_offensive_ratio[i] = window_attacking.sum() / max(len(window_attacking), 1.0)
+                    if np.isnan(recent_offensive_ratio[i]) or np.isinf(recent_offensive_ratio[i]):
+                        recent_offensive_ratio[i] = 0.5
+                else:
+                    recent_offensive_ratio[i] = 0.5
+            else:
+                recent_offensive_ratio[i] = 0.5
+    
+    # 공격/수비 전환 관련 피처
+    team_switch_interval = np.zeros(len(df))  # 마지막 팀 전환 후 경과 이벤트 수
+    for i in range(1, len(df)):
+        if team_ids[i] != team_ids[i-1]:
+            team_switch_interval[i] = 0
+        else:
+            team_switch_interval[i] = team_switch_interval[i-1] + 1
+    team_switch_interval = team_switch_interval / max(50.0, 1.0)  # 정규화
+    team_switch_interval = np.where(np.isnan(team_switch_interval) | np.isinf(team_switch_interval), 
+                                    0.0, team_switch_interval)
+    
+    # 시간대별 패턴 (경기 시간 기준)
+    period_time_ratio = np.zeros(len(df))
+    if len(time_seconds) > 1:
+        time_seconds_clean = np.where(np.isnan(time_seconds), 0.0, time_seconds)
+        for period in [1, 2]:
+            period_mask = period_ids == period
+            if period_mask.sum() > 0:
+                period_times = time_seconds_clean[period_mask]
+                period_min = period_times.min()
+                period_max = period_times.max()
+                if period_max > period_min:
+                    period_time_ratio[period_mask] = (period_times - period_min) / (period_max - period_min)
+                period_time_ratio[period_mask] = np.where(
+                    np.isnan(period_time_ratio[period_mask]) | np.isinf(period_time_ratio[period_mask]),
+                    0.5, period_time_ratio[period_mask]
+                )
+    
+    # 액션 타입 시퀀스 패턴 (최근 3개 액션 타입의 다양성)
+    action_type_diversity = np.zeros(len(df))
+    for i in range(2, len(df)):
+        recent_types = type_names[i-2:i+1]
+        recent_types = recent_types[~pd.isna(recent_types)] if hasattr(pd, 'isna') else recent_types
+        if len(recent_types) > 0:
+            unique_types = len(np.unique(recent_types))
+            action_type_diversity[i] = unique_types / max(len(recent_types), 1.0)
+        else:
+            action_type_diversity[i] = 0.0
+    
+    # 상대 팀 ID 계산 (같은 경기 내 다른 팀)
+    opponent_team_ids = np.zeros(len(df), dtype=int)
+    for game_id_val in df['game_id'].unique():
+        game_mask = df['game_id'] == game_id_val
+        game_teams = df[game_mask]['team_id'].unique()
+        if len(game_teams) == 2:
+            for i in np.where(game_mask)[0]:
+                opponent_team_ids[i] = game_teams[game_teams != team_ids[i]][0] if len(game_teams[game_teams != team_ids[i]]) > 0 else team_ids[i]
+        else:
+            opponent_team_ids[game_mask] = team_ids[game_mask]
+    
     for i in range(len(df)):
         # Previous event features
         if i > 0:
@@ -244,7 +407,32 @@ def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
             prev_speed = 0.0
             curr_dt = 0.0
         
-        # 현재 이벤트의 입력 (총 31개 numerical features)
+        # Global stats 피처 (선수, 팀, 액션, 구역, 경기)
+        # 해당 경기 "이전까지의" 누적 통계만 사용 (Data Leakage 방지)
+        game_cumulative = get_game_cumulative_stats(game_id, global_stats)
+        player_feats = get_player_stats_features(player_ids[i], game_cumulative)  # 8개
+        team_feats = get_team_stats_features(team_ids[i], game_cumulative)  # 8개
+        # 상대 팀 통계 추가
+        opponent_team_feats = get_team_stats_features(opponent_team_ids[i], game_cumulative)  # 8개
+        # NaN 체크 및 대체
+        opponent_team_feats = np.array(opponent_team_feats, dtype="float32")
+        opponent_team_feats = np.where(np.isnan(opponent_team_feats), 0.0, opponent_team_feats)
+        opponent_team_feats = np.where(np.isinf(opponent_team_feats), 0.0, opponent_team_feats)
+        opponent_team_feats = opponent_team_feats.tolist()
+        action_feats = get_action_stats_features(type_names[i], game_cumulative)  # 3개
+        zone_feats = get_zone_stats_features(raw_sx[i], raw_sy[i], game_cumulative)  # 3개
+        game_feats = get_game_stats_features(game_id, team_ids[i], game_cumulative, match_info_dict)  # 3개
+        
+        # 경기 내 실시간 통계 (현재 이벤트 이전까지)
+        # 에피소드/경기/시즌 통계 구분: game_id로 경기, game_episode로 에피소드 구분
+        if game_episode:
+            ingame_feats = get_ingame_stats_features(
+                game_id, game_episode, i, player_ids[i], team_ids[i], global_stats
+            )  # 15개 (에피소드 5 + 경기 5 + 시즌 5)
+        else:
+            ingame_feats = [0.0] * 15  # 기본값
+        
+        # 현재 이벤트의 입력 (총 90개 numerical features = 41 기본 + 33 global stats + 15 에피소드/경기/시즌 + 1 game_day)
         feat = [
             sx[i], sy[i],  # 현재 이벤트의 start 좌표
             ex[i], ey[i],  # 현재 이벤트의 end_x, end_y (마지막은 0으로 마스킹됨)
@@ -266,7 +454,7 @@ def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
             same_team_as_prev[i],  # 이전 이벤트와 같은 팀인지
             cumulative_x[i],  # 누적 x 이동량
             event_idx_ratio[i],  # 에피소드 내 이벤트 위치
-            # 새로운 피처들 (10개 추가)
+            # 에피소드 내 피처들 (10개)
             shooting_angle[i],  # 골대 양 포스트 사이 각도
             is_central[i],  # 중앙 영역 여부
             is_attacking_6yard[i],  # 공격 6야드 박스 여부
@@ -277,8 +465,33 @@ def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
             curr_vs_avg_y[i],  # 현재 vs 평균 y 차이
             is_goal_front[i],  # 골대 정면 여부
             direction_consistency[i],  # 이동 방향 일관성
+            # 시계열 패턴 피처들 (8개)
+            recent_avg_x[i],  # 최근 5개 이벤트 평균 x
+            recent_avg_y[i],  # 최근 5개 이벤트 평균 y
+            recent_avg_speed[i],  # 최근 5개 이벤트 평균 속도
+            recent_avg_distance[i],  # 최근 5개 이벤트 평균 거리
+            recent_team_switch_count[i],  # 최근 5개 중 팀 전환 횟수
+            recent_pass_ratio[i],  # 최근 5개 중 패스 비율
+            recent_offensive_ratio[i],  # 최근 5개 중 공격 영역 비율
+            team_switch_interval[i],  # 마지막 팀 전환 후 경과 이벤트 수
+            # 시간대별 패턴 (2개)
+            period_time_ratio[i],  # 경기 내 상대 시간 (전반/후반 내)
+            action_type_diversity[i],  # 최근 3개 액션 타입 다양성
+            # Global stats 피처들 (33개 = 25 + 8 상대팀)
+            *player_feats,  # 선수 통계 (8개)
+            *team_feats,  # 팀 통계 (8개)
+            *opponent_team_feats,  # 상대 팀 통계 (8개)
+            *action_feats,  # 액션 타입 통계 (3개)
+            *zone_feats,  # 위치 구역 통계 (3개)
+            *game_feats,  # 경기 통계 (3개)
+            # 경기 내 실시간 통계 (15개)
+            *ingame_feats,  # 경기 내 통계 (에피소드 5 + 경기 5 + 시즌 5)
         ]
-        numerical_features.append(feat)
+        # NaN/Inf 체크 및 대체
+        feat = np.array(feat, dtype="float32")
+        feat = np.where(np.isnan(feat), 0.0, feat)
+        feat = np.where(np.isinf(feat), 0.0, feat)
+        numerical_features.append(feat.tolist())
     
     # Vocab 정보를 사용하여 인덱스 변환
     type_result_to_idx = vocab_info['type_result_to_idx']
@@ -300,8 +513,13 @@ def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
     venue_idx = venue_to_idx.get(venue, 0)
     game_day_norm = game_day / max(max_game_day, 1)
     
+    # 최종 검증
+    numerical_features_array = np.array(numerical_features, dtype="float32")
+    numerical_features_array = np.where(np.isnan(numerical_features_array), 0.0, numerical_features_array)
+    numerical_features_array = np.where(np.isinf(numerical_features_array), 0.0, numerical_features_array)
+    
     return {
-        'numerical_features': np.array(numerical_features, dtype="float32"),  # [N_events, 21]
+        'numerical_features': numerical_features_array,  # [N_events, 90]
         'type_result_indices': np.array(type_result_indices, dtype="int64"),
         'team_indices': np.array(team_indices, dtype="int64"),
         'player_indices': np.array(player_indices, dtype="int64"),
@@ -318,7 +536,7 @@ def load_test_episode_sequence(filepath, vocab_info, match_info_dict=None):
     }
 
 
-def load_all_test_episodes(test_dir, vocab_info, match_info_dict=None):
+def load_all_test_episodes(test_dir, vocab_info, match_info_dict=None, global_stats=None):
     """모든 테스트 에피소드 파일을 로드"""
     episodes = []
     episode_paths = []
@@ -331,7 +549,7 @@ def load_all_test_episodes(test_dir, vocab_info, match_info_dict=None):
     
     # 테스트 에피소드 로드
     for filepath in tqdm(all_files, desc="테스트 에피소드 로드 중"):
-        data = load_test_episode_sequence(filepath, vocab_info, match_info_dict)
+        data = load_test_episode_sequence(filepath, vocab_info, match_info_dict, global_stats)
         if data is not None and len(data['numerical_features']) > 0:
             episodes.append(data)
             episode_paths.append(filepath)
@@ -482,10 +700,19 @@ def main():
     match_info_dict = load_match_info(MATCH_INFO_PATH)
     print(f"총 {len(match_info_dict)}개의 경기 정보 로드 완료")
     
+    # 2.5. Global stats 로드
+    print("=" * 50)
+    print("Global stats 로드 중...")
+    global_stats = load_global_stats(GLOBAL_STATS_PATH)
+    if global_stats is not None:
+        print(f"Global stats 로드 완료 (선수: {len(global_stats.get('player_stats', {}))}명, 팀: {len(global_stats.get('team_stats', {}))}개)")
+    else:
+        print("Global stats 파일이 없습니다. 기본값을 사용합니다.")
+    
     # 3. Test 데이터 로드
     print("=" * 50)
     print("Test 데이터 로드 중...")
-    test_episodes, test_episode_paths = load_all_test_episodes(TEST_DIR, vocab_info, match_info_dict)
+    test_episodes, test_episode_paths = load_all_test_episodes(TEST_DIR, vocab_info, match_info_dict, global_stats)
     
     # 3. Dataset & DataLoader
     test_dataset = TestEpisodeDataset(test_episodes, max_seq_len=MAX_SEQ_LEN)

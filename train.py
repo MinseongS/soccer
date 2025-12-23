@@ -16,9 +16,10 @@ from torch.utils.data import Dataset, DataLoader
 SEED = 42
 TRAIN_DIR = "./data/train"
 MATCH_INFO_PATH = "./data/match_info.csv"
+GLOBAL_STATS_PATH = "./data/global_stats.json"
 BATCH_SIZE = 128
 EPOCHS = 200
-LR = 1e-4
+LR = 3e-5  # 학습률 조정 (안정성과 속도 균형)
 D_MODEL = 384  # 256 -> 384로 증가
 NHEAD = 8
 NUM_LAYERS = 6  # 4 -> 6으로 증가
@@ -27,7 +28,7 @@ DROPOUT = 0.1
 MASK_PROB = 0.15  # 마스킹 확률
 MAX_SEQ_LEN = 512
 WARMUP_EPOCHS = 5  # Learning rate warmup
-GRAD_CLIP = 1.0  # Gradient clipping
+GRAD_CLIP = 0.5  # Gradient clipping (적절한 수준)
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 print("Using device:", DEVICE)
@@ -63,7 +64,247 @@ def load_match_info(match_info_path):
     return match_info_dict
 
 
-def load_episode_sequence(filepath, match_info_dict=None):
+def load_global_stats(global_stats_path):
+    """
+    전역 통계 파일을 로드합니다.
+    """
+    if os.path.exists(global_stats_path):
+        with open(global_stats_path, 'r') as f:
+            return json.load(f)
+    return None
+
+
+def get_player_stats_features(player_id, game_stats):
+    """선수 통계 피처를 반환합니다.
+    
+    Args:
+        player_id: 선수 ID
+        game_stats: 해당 경기에서 사용할 수 있는 통계 (해당 경기 이전까지의 누적)
+    """
+    default = [0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0]
+    
+    if game_stats is None:
+        return default
+    
+    player_stats = game_stats.get('player_stats', {})
+    stats = player_stats.get(str(player_id), None)
+    
+    if stats is None:
+        return default
+    
+    return [
+        stats.get('pass_success_rate', 0.5),
+        stats.get('avg_pass_distance', 0.0),
+        stats.get('shot_count', 0.0),
+        stats.get('avg_start_x', 0.5),
+        stats.get('avg_start_y', 0.5),
+        stats.get('defensive_ratio', 0.0),
+        stats.get('avg_carry_distance', 0.0),
+        stats.get('action_entropy', 0.0),
+    ]
+
+
+def get_team_stats_features(team_id, game_stats):
+    """팀 통계 피처를 반환합니다.
+    
+    Args:
+        team_id: 팀 ID
+        game_stats: 해당 경기에서 사용할 수 있는 통계 (해당 경기 이전까지의 누적)
+    """
+    default = [0.5, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0]
+    
+    if game_stats is None:
+        return default
+    
+    team_stats = game_stats.get('team_stats', {})
+    stats = team_stats.get(str(team_id), None)
+    
+    if stats is None:
+        return default
+    
+    return [
+        stats.get('pass_success_rate', 0.5),
+        stats.get('avg_pass_distance', 0.0),
+        stats.get('avg_x', 0.5),
+        stats.get('avg_y', 0.5),
+        stats.get('offensive_ratio', 0.5),
+        stats.get('defensive_ratio', 0.0),
+        stats.get('shots_per_100_events', 0.0),
+        0.0,  # 예비 슬롯
+    ]
+
+
+def get_action_stats_features(type_name, game_stats):
+    """액션 타입 통계 피처를 반환합니다.
+    
+    Args:
+        type_name: 액션 타입 이름
+        game_stats: 해당 경기에서 사용할 수 있는 통계 (해당 경기 이전까지의 누적)
+    """
+    default = [0.0, 0.5, 0.0]
+    
+    if game_stats is None:
+        return default
+    
+    action_stats = game_stats.get('action_stats', {})
+    stats = action_stats.get(type_name, None)
+    
+    if stats is None:
+        return default
+    
+    return [
+        stats.get('avg_distance', 0.0),
+        stats.get('success_rate', 0.5),
+        stats.get('frequency', 0.0),
+    ]
+
+
+def get_zone_stats_features(start_x, start_y, game_stats):
+    """위치 구역 통계 피처를 반환합니다.
+    
+    Args:
+        start_x, start_y: 시작 좌표
+        game_stats: 해당 경기에서 사용할 수 있는 통계 (해당 경기 이전까지의 누적)
+    """
+    default = [0.5, 0.0, 0.0]
+    
+    if game_stats is None:
+        return default
+    
+    # 그리드 좌표 계산 (5x3)
+    if start_x <= 21:
+        gx = 0
+    elif start_x <= 42:
+        gx = 1
+    elif start_x <= 63:
+        gx = 2
+    elif start_x <= 84:
+        gx = 3
+    else:
+        gx = 4
+    
+    if start_y <= 22.67:
+        gy = 0
+    elif start_y <= 45.33:
+        gy = 1
+    else:
+        gy = 2
+    
+    zone_stats = game_stats.get('zone_stats', {})
+    key = f"{gx}_{gy}"
+    stats = zone_stats.get(key, None)
+    
+    if stats is None:
+        return default
+    
+    return [
+        stats.get('pass_success_rate', 0.5),
+        stats.get('shot_success_rate', 0.0),
+        stats.get('event_density', 0.0),
+    ]
+
+
+def get_game_stats_features(game_id, team_id, game_stats, match_info_dict):
+    """경기 통계 피처를 반환합니다.
+    
+    이 함수는 현재 경기 결과를 사용하지 않고 기본값만 반환합니다.
+    (경기 결과는 미래 정보이므로 Data Leakage 방지)
+    """
+    # 경기 결과는 Data Leakage이므로 사용하지 않음
+    return [0.0, 0.0, 0.0]
+
+
+def get_game_cumulative_stats(game_id, global_stats):
+    """해당 경기에서 사용할 수 있는 통계를 반환합니다.
+    
+    이 통계는 해당 경기 "이전까지의" 누적 데이터만 포함합니다.
+    """
+    if global_stats is None:
+        return None
+    
+    game_cumulative = global_stats.get('game_cumulative_stats', {})
+    return game_cumulative.get(str(game_id), None)
+
+
+def get_ingame_stats_features(game_id, game_episode, event_idx, player_id, team_id, global_stats):
+    """에피소드/경기/시즌 통계 피처를 반환합니다.
+    
+    Args:
+        game_id: 경기 ID (예: 126283)
+        game_episode: game_episode (예: "126283_1")
+        event_idx: 에피소드 내 이벤트 인덱스 (0부터 시작)
+        player_id: 선수 ID
+        team_id: 팀 ID
+        global_stats: 전역 통계
+    
+    Returns:
+        [에피소드 통계 5개, 경기 통계 5개, 시즌 통계 5개] = 총 15개
+    """
+    default_episode = [0.0, 0.5, 0.0, 0.5, 0.0]
+    default_game = [0.0, 0.5, 0.0, 0.5, 0.0]
+    default_season = [0.0, 0.5, 0.0, 0.5, 0.0]
+    
+    if global_stats is None:
+        return default_episode + default_game + default_season
+    
+    # 1. 에피소드 통계 (에피소드 내에서만)
+    episode_stats_dict = global_stats.get('episode_stats', {})
+    episode_stats_list = episode_stats_dict.get(str(game_episode), None)
+    
+    if episode_stats_list is None or event_idx >= len(episode_stats_list):
+        episode_feats = default_episode
+    else:
+        ep_stats = episode_stats_list[event_idx]
+        episode_feats = [
+            ep_stats.get('player_episode_events', 0.0),
+            ep_stats.get('player_episode_pass_success', 0.5),
+            ep_stats.get('player_episode_shots', 0.0),
+            ep_stats.get('team_episode_possession', 0.5),
+            ep_stats.get('team_episode_shots', 0.0),
+        ]
+    
+    # 2. 경기 통계 (경기 전체에서 누적)
+    game_stats_list = global_stats.get('game_stats', {}).get(str(game_id), None)
+    
+    if game_stats_list is None:
+        game_feats = default_game
+    else:
+        # 경기 내에서 해당 이벤트를 찾기
+        game_event = None
+        for event in game_stats_list:
+            if event['game_episode'] == game_episode and event['event_idx_in_episode'] == event_idx:
+                game_event = event
+                break
+        
+        if game_event is None:
+            game_feats = default_game
+        else:
+            game_feats = [
+                game_event.get('player_game_events', 0.0),
+                game_event.get('player_game_pass_success', 0.5),
+                game_event.get('player_game_shots', 0.0),
+                game_event.get('team_game_possession', 0.5),
+                game_event.get('team_game_shots', 0.0),
+            ]
+    
+    # 3. 시즌 통계 (경기 이전까지의 누적)
+    game_cumulative = get_game_cumulative_stats(game_id, global_stats)
+    player_feats_season = get_player_stats_features(player_id, game_cumulative)
+    team_feats_season = get_team_stats_features(team_id, game_cumulative)
+    
+    # 시즌 통계는 선수/팀 통계에서 일부만 사용 (5개로 맞춤)
+    season_feats = [
+        player_feats_season[0],  # pass_success_rate
+        player_feats_season[2],  # shot_count
+        team_feats_season[0],  # pass_success_rate
+        team_feats_season[4],  # offensive_ratio
+        team_feats_season[6],  # shots_per_100_events
+    ]
+    
+    return episode_feats + game_feats + season_feats
+
+
+def load_episode_sequence(filepath, match_info_dict=None, global_stats=None):
     """
     에피소드 CSV 파일을 읽어서 각 이벤트 단위로 변환
     각 이벤트에서 이전 이벤트들의 정보를 보고 현재 이벤트의 end_x, end_y를 예측
@@ -79,6 +320,9 @@ def load_episode_sequence(filepath, match_info_dict=None):
     
     # 파일 경로에서 game_id 추출 (예: data/train/126283/126283_1.csv -> 126283)
     game_id = int(os.path.basename(os.path.dirname(filepath)))
+    
+    # game_episode 추출 (예: "126283_1")
+    game_episode = df['game_episode'].iloc[0] if 'game_episode' in df.columns else None
     
     # match_info에서 해당 game_id의 정보 가져오기
     if match_info_dict is not None and game_id in match_info_dict:
@@ -268,6 +512,166 @@ def load_episode_sequence(filepath, match_info_dict=None):
     dt = np.zeros(len(df))
     dt[1:] = time_seconds[1:] - time_seconds[:-1]
     dt = dt / (np.max(dt) + 1e-8)  # 정규화 (0~1 범위)
+    
+    # ========== 추가 시계열 패턴 피처 ==========
+    # 최근 5개 이벤트의 통계
+    window_size = 5
+    recent_avg_x = np.zeros(len(df))
+    recent_avg_y = np.zeros(len(df))
+    recent_avg_speed = np.zeros(len(df))
+    recent_avg_distance = np.zeros(len(df))
+    recent_team_switch_count = np.zeros(len(df))  # 최근 5개 중 팀 전환 횟수
+    recent_pass_ratio = np.zeros(len(df))  # 최근 5개 중 패스 비율
+    recent_offensive_ratio = np.zeros(len(df))  # 최근 5개 중 공격 영역 비율
+    
+    for i in range(len(df)):
+        start_idx = max(0, i - window_size)
+        window_events = df.iloc[start_idx:i+1] if i > 0 else df.iloc[i:i+1]
+        
+        if len(window_events) > 0:
+            # NaN 체크 및 대체
+            start_x_vals = window_events['start_x'].values
+            start_y_vals = window_events['start_y'].values
+            start_x_vals = np.where(np.isnan(start_x_vals), 0.0, start_x_vals)
+            start_y_vals = np.where(np.isnan(start_y_vals), 0.0, start_y_vals)
+            
+            recent_avg_x[i] = np.mean(start_x_vals) / 105.0
+            recent_avg_y[i] = np.mean(start_y_vals) / 68.0
+            
+            # NaN 체크
+            if np.isnan(recent_avg_x[i]) or np.isinf(recent_avg_x[i]):
+                recent_avg_x[i] = 0.5  # 기본값 (필드 중앙)
+            if np.isnan(recent_avg_y[i]) or np.isinf(recent_avg_y[i]):
+                recent_avg_y[i] = 0.5  # 기본값 (필드 중앙)
+            
+            # 속도 계산 (거리/시간)
+            if len(window_events) > 1:
+                # NaN 체크 및 대체
+                end_x_vals = window_events['end_x'].values
+                end_y_vals = window_events['end_y'].values
+                start_x_vals = window_events['start_x'].values
+                start_y_vals = window_events['start_y'].values
+                
+                end_x_vals = np.where(np.isnan(end_x_vals), start_x_vals, end_x_vals)
+                end_y_vals = np.where(np.isnan(end_y_vals), start_y_vals, end_y_vals)
+                start_x_vals = np.where(np.isnan(start_x_vals), 0.0, start_x_vals)
+                start_y_vals = np.where(np.isnan(start_y_vals), 0.0, start_y_vals)
+                
+                window_distances = np.sqrt(
+                    (end_x_vals - start_x_vals)**2 +
+                    (end_y_vals - start_y_vals)**2
+                )
+                window_distances = np.where(np.isnan(window_distances), 0.0, window_distances)
+                
+                window_times = window_events['time_seconds'].values
+                window_times = np.where(np.isnan(window_times), 0.0, window_times)
+                window_dt = np.diff(window_times)
+                window_dt = np.where(window_dt > 0, window_dt, 1e-8)
+                window_speeds = window_distances[:-1] / window_dt
+                window_speeds = np.where(np.isnan(window_speeds) | np.isinf(window_speeds), 0.0, window_speeds)
+                if len(window_speeds) > 0:
+                    avg_speed = np.mean(window_speeds)
+                    recent_avg_speed[i] = (avg_speed / 10.0) if not np.isnan(avg_speed) and not np.isinf(avg_speed) else 0.0
+                else:
+                    recent_avg_speed[i] = 0.0
+                
+                if len(window_distances) > 0:
+                    avg_dist = np.mean(window_distances)
+                    recent_avg_distance[i] = (avg_dist / 105.0) if not np.isnan(avg_dist) and not np.isinf(avg_dist) else 0.0
+                else:
+                    recent_avg_distance[i] = 0.0
+            else:
+                recent_avg_speed[i] = 0.0
+                recent_avg_distance[i] = 0.0
+            
+            # 팀 전환 횟수
+            if len(window_events) > 1:
+                team_changes = (window_events['team_id'].values[1:] != window_events['team_id'].values[:-1]).sum()
+                recent_team_switch_count[i] = team_changes / max(min(window_size, len(window_events)), 1.0)
+            # NaN 체크
+            if np.isnan(recent_team_switch_count[i]) or np.isinf(recent_team_switch_count[i]):
+                recent_team_switch_count[i] = 0.0
+            else:
+                recent_team_switch_count[i] = 0.0
+            
+            # 패스 비율
+            if len(window_events) > 0:
+                pass_count = (window_events['type_name'].isin(['Pass', 'Pass_Freekick', 'Cross'])).sum()
+                recent_pass_ratio[i] = pass_count / max(len(window_events), 1.0)
+                # NaN 체크
+                if np.isnan(recent_pass_ratio[i]) or np.isinf(recent_pass_ratio[i]):
+                    recent_pass_ratio[i] = 0.0
+            else:
+                recent_pass_ratio[i] = 0.0
+            
+            # 공격 영역 비율 (공격 반쪽)
+            if i > 0:
+                window_attacking = is_attacking_half[start_idx:i+1]
+                if len(window_attacking) > 0:
+                    recent_offensive_ratio[i] = window_attacking.sum() / max(len(window_attacking), 1.0)
+                    # NaN 체크
+                    if np.isnan(recent_offensive_ratio[i]) or np.isinf(recent_offensive_ratio[i]):
+                        recent_offensive_ratio[i] = 0.5
+                else:
+                    recent_offensive_ratio[i] = 0.5  # 기본값
+            else:
+                recent_offensive_ratio[i] = 0.5  # 기본값
+    
+    # 공격/수비 전환 관련 피처
+    team_switch_interval = np.zeros(len(df))  # 마지막 팀 전환 후 경과 이벤트 수
+    for i in range(1, len(df)):
+        if team_ids[i] != team_ids[i-1]:
+            team_switch_interval[i] = 0
+        else:
+            team_switch_interval[i] = team_switch_interval[i-1] + 1
+    team_switch_interval = team_switch_interval / max(50.0, 1.0)  # 정규화
+    # NaN 체크
+    team_switch_interval = np.where(np.isnan(team_switch_interval) | np.isinf(team_switch_interval), 
+                                    0.0, team_switch_interval)
+    
+    # 시간대별 패턴 (경기 시간 기준)
+    # 전반/후반 구분은 이미 period_id로 있음
+    # 추가로 경기 내 상대 시간 (0~1)
+    period_time_ratio = np.zeros(len(df))
+    if len(time_seconds) > 1:
+        # NaN 체크
+        time_seconds_clean = np.where(np.isnan(time_seconds), 0.0, time_seconds)
+        for period in [1, 2]:
+            period_mask = period_ids == period
+            if period_mask.sum() > 0:
+                period_times = time_seconds_clean[period_mask]
+                period_min = period_times.min()
+                period_max = period_times.max()
+                if period_max > period_min:
+                    period_time_ratio[period_mask] = (period_times - period_min) / (period_max - period_min)
+                # NaN 체크
+                period_time_ratio[period_mask] = np.where(
+                    np.isnan(period_time_ratio[period_mask]) | np.isinf(period_time_ratio[period_mask]),
+                    0.5, period_time_ratio[period_mask]
+                )
+    
+    # 액션 타입 시퀀스 패턴 (최근 3개 액션 타입의 다양성)
+    action_type_diversity = np.zeros(len(df))
+    for i in range(2, len(df)):
+        recent_types = type_names[i-2:i+1]
+        # NaN 체크
+        recent_types = recent_types[~pd.isna(recent_types)] if hasattr(pd, 'isna') else recent_types
+        if len(recent_types) > 0:
+            unique_types = len(np.unique(recent_types))
+            action_type_diversity[i] = unique_types / max(len(recent_types), 1.0)  # 0~1
+        else:
+            action_type_diversity[i] = 0.0
+    
+    # 상대 팀 ID 계산 (같은 경기 내 다른 팀)
+    opponent_team_ids = np.zeros(len(df), dtype=int)
+    for game_id_val in df['game_id'].unique():
+        game_mask = df['game_id'] == game_id_val
+        game_teams = df[game_mask]['team_id'].unique()
+        if len(game_teams) == 2:
+            for i in np.where(game_mask)[0]:
+                opponent_team_ids[i] = game_teams[game_teams != team_ids[i]][0] if len(game_teams[game_teams != team_ids[i]]) > 0 else team_ids[i]
+        else:
+            opponent_team_ids[game_mask] = team_ids[game_mask]
 
     for i in range(len(df)):
         # Previous event features
@@ -287,7 +691,32 @@ def load_episode_sequence(filepath, match_info_dict=None):
             prev_speed = 0.0
             curr_dt = 0.0
         
-        # 현재 이벤트의 입력 (총 31개 numerical features)
+        # Global stats 피처 (선수, 팀, 액션, 구역, 경기)
+        # 해당 경기 "이전까지의" 누적 통계만 사용 (Data Leakage 방지)
+        game_cumulative = get_game_cumulative_stats(game_id, global_stats)
+        player_feats = get_player_stats_features(player_ids[i], game_cumulative)  # 8개
+        team_feats = get_team_stats_features(team_ids[i], game_cumulative)  # 8개
+        # 상대 팀 통계 추가
+        opponent_team_feats = get_team_stats_features(opponent_team_ids[i], game_cumulative)  # 8개
+        # NaN 체크 및 대체
+        opponent_team_feats = np.array(opponent_team_feats, dtype="float32")
+        opponent_team_feats = np.where(np.isnan(opponent_team_feats), 0.0, opponent_team_feats)
+        opponent_team_feats = np.where(np.isinf(opponent_team_feats), 0.0, opponent_team_feats)
+        opponent_team_feats = opponent_team_feats.tolist()
+        action_feats = get_action_stats_features(type_names[i], game_cumulative)  # 3개
+        zone_feats = get_zone_stats_features(raw_sx[i], raw_sy[i], game_cumulative)  # 3개
+        game_feats = get_game_stats_features(game_id, team_ids[i], game_cumulative, match_info_dict)  # 3개
+        
+        # 경기 내 실시간 통계 (현재 이벤트 이전까지)
+        # 에피소드/경기/시즌 통계 구분: game_id로 경기, game_episode로 에피소드 구분
+        if game_episode:
+            ingame_feats = get_ingame_stats_features(
+                game_id, game_episode, i, player_ids[i], team_ids[i], global_stats
+            )  # 15개 (에피소드 5 + 경기 5 + 시즌 5)
+        else:
+            ingame_feats = [0.0] * 15  # 기본값
+        
+        # 현재 이벤트의 입력 (총 90개 numerical features = 41 기본 + 33 global stats + 15 에피소드/경기/시즌 + 1 game_day)
         feat = [
             sx[i], sy[i],  # 현재 이벤트의 start 좌표
             ex[i], ey[i],  # 현재 이벤트의 end_x, end_y (학습 시 마스킹됨)
@@ -309,7 +738,7 @@ def load_episode_sequence(filepath, match_info_dict=None):
             same_team_as_prev[i],  # 이전 이벤트와 같은 팀인지
             cumulative_x[i],  # 누적 x 이동량
             event_idx_ratio[i],  # 에피소드 내 이벤트 위치
-            # 새로운 피처들 (10개 추가)
+            # 에피소드 내 피처들 (10개)
             shooting_angle[i],  # 골대 양 포스트 사이 각도
             is_central[i],  # 중앙 영역 여부
             is_attacking_6yard[i],  # 공격 6야드 박스 여부
@@ -320,14 +749,44 @@ def load_episode_sequence(filepath, match_info_dict=None):
             curr_vs_avg_y[i],  # 현재 vs 평균 y 차이
             is_goal_front[i],  # 골대 정면 여부
             direction_consistency[i],  # 이동 방향 일관성
+            # 시계열 패턴 피처들 (8개)
+            recent_avg_x[i],  # 최근 5개 이벤트 평균 x
+            recent_avg_y[i],  # 최근 5개 이벤트 평균 y
+            recent_avg_speed[i],  # 최근 5개 이벤트 평균 속도
+            recent_avg_distance[i],  # 최근 5개 이벤트 평균 거리
+            recent_team_switch_count[i],  # 최근 5개 중 팀 전환 횟수
+            recent_pass_ratio[i],  # 최근 5개 중 패스 비율
+            recent_offensive_ratio[i],  # 최근 5개 중 공격 영역 비율
+            team_switch_interval[i],  # 마지막 팀 전환 후 경과 이벤트 수
+            # 시간대별 패턴 (2개)
+            period_time_ratio[i],  # 경기 내 상대 시간 (전반/후반 내)
+            action_type_diversity[i],  # 최근 3개 액션 타입 다양성
+            # Global stats 피처들 (33개 = 25 + 8 상대팀)
+            *player_feats,  # 선수 통계 (8개)
+            *team_feats,  # 팀 통계 (8개)
+            *opponent_team_feats,  # 상대 팀 통계 (8개)
+            *action_feats,  # 액션 타입 통계 (3개)
+            *zone_feats,  # 위치 구역 통계 (3개)
+            *game_feats,  # 경기 통계 (3개)
+            # 경기 내 실시간 통계 (15개)
+            *ingame_feats,  # 경기 내 통계 (에피소드 5 + 경기 5 + 시즌 5)
         ]
-        numerical_features.append(feat)
+        # NaN/Inf 체크 및 대체
+        feat = np.array(feat, dtype="float32")
+        feat = np.where(np.isnan(feat), 0.0, feat)
+        feat = np.where(np.isinf(feat), 0.0, feat)
+        numerical_features.append(feat.tolist())
         
         # 타겟: 현재 이벤트의 end_x, end_y
         end_targets.append([ex[i], ey[i]])
     
+    # 최종 검증
+    numerical_features_array = np.array(numerical_features, dtype="float32")
+    numerical_features_array = np.where(np.isnan(numerical_features_array), 0.0, numerical_features_array)
+    numerical_features_array = np.where(np.isinf(numerical_features_array), 0.0, numerical_features_array)
+    
     return {
-        'numerical_features': np.array(numerical_features, dtype="float32"),  # [N_events, 21] (새 피처 포함)
+        'numerical_features': numerical_features_array,  # [N_events, 90] (새 피처 포함)
         'end_targets': np.array(end_targets, dtype="float32"),  # [N_events, 2] 각 이벤트의 end_x, end_y
         'type_result_combined': type_result_combined,
         'team_ids': team_ids,
@@ -407,7 +866,8 @@ def load_vocab_info(filepath="vocab_info.json"):
     return vocab_info
 
 
-def load_all_episodes(train_dir, vocab_info=None, vocab_file="vocab_info.json", match_info_path=MATCH_INFO_PATH):
+def load_all_episodes(train_dir, vocab_info=None, vocab_file="vocab_info.json", 
+                      match_info_path=MATCH_INFO_PATH, global_stats_path=GLOBAL_STATS_PATH):
     """모든 에피소드 파일을 로드
     
     Args:
@@ -415,6 +875,7 @@ def load_all_episodes(train_dir, vocab_info=None, vocab_file="vocab_info.json", 
         vocab_info: 기존 vocab 정보 (None이면 수집)
         vocab_file: vocab 정보 저장 파일 경로
         match_info_path: match_info.csv 파일 경로
+        global_stats_path: global_stats.json 파일 경로
     """
     episodes = []
     episode_paths = []
@@ -423,6 +884,14 @@ def load_all_episodes(train_dir, vocab_info=None, vocab_file="vocab_info.json", 
     print("Match info 로드 중...")
     match_info_dict = load_match_info(match_info_path)
     print(f"총 {len(match_info_dict)}개의 경기 정보 로드 완료")
+    
+    # global_stats 로드
+    print("Global stats 로드 중...")
+    global_stats = load_global_stats(global_stats_path)
+    if global_stats is not None:
+        print(f"Global stats 로드 완료 (선수: {len(global_stats.get('player_stats', {}))}명, 팀: {len(global_stats.get('team_stats', {}))}개)")
+    else:
+        print("Global stats 파일이 없습니다. 기본값을 사용합니다.")
     
     # Vocab 정보 로드 또는 수집
     if vocab_info is None:
@@ -449,7 +918,7 @@ def load_all_episodes(train_dir, vocab_info=None, vocab_file="vocab_info.json", 
             # 첫 번째 패스: vocab 수집 (모든 파일 확인)
             print("Vocab 수집 중...")
             for filepath in tqdm(all_files, desc="Vocab 수집"):
-                data = load_episode_sequence(filepath, match_info_dict)
+                data = load_episode_sequence(filepath, match_info_dict, global_stats)
                 if data is not None:
                     all_type_result_combined.update(data['type_result_combined'])
                     all_team_ids.update(data['team_ids'])
@@ -505,7 +974,7 @@ def load_all_episodes(train_dir, vocab_info=None, vocab_file="vocab_info.json", 
     
     # 두 번째 패스: 실제 데이터 로드
     for filepath in tqdm(all_files, desc="에피소드 로드 중"):
-        data = load_episode_sequence(filepath, match_info_dict)
+        data = load_episode_sequence(filepath, match_info_dict, global_stats)
         if data is not None and len(data['numerical_features']) > 1:
             # Categorical features를 인덱스로 변환
             # 각 이벤트마다 하나의 타임스텝
@@ -749,9 +1218,9 @@ class TransformerDecoderModel(nn.Module):
         self.venue_embedding = nn.Embedding(num_venues, venue_embed_dim)
         
         # Numerical features projection
-        # 기존 14개 + 새로운 7개 (dist_to_goal, angle_to_goal, prev_end_to_curr_start_x/y, 
-        # same_team_as_prev, cumulative_x, event_idx_ratio) + game_day_norm = 22개
-        num_numerical_features = 31  # 10개 피처 추가 (기존 21 + 새 10)
+        # 41 기본 피처 + 33 global stats + 15 에피소드/경기/시즌 = 89개
+        # game_day_norm은 forward에서 추가되어 총 90개
+        num_numerical_features = 90  # 41 기본 + 33 global stats + 15 에피소드/경기/시즌 + 1 game_day (forward에서 추가)
         numerical_embed_dim = remaining_dim
         self.numerical_projection = nn.Linear(num_numerical_features, numerical_embed_dim)
         
@@ -775,9 +1244,14 @@ class TransformerDecoderModel(nn.Module):
         )
         self.transformer_decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_layers)
         
-        # 출력 프로젝션 (MLP Head로 변경)
+        # 출력 프로젝션 (더 깊은 MLP Head)
         self.output_head = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(d_model, d_model // 2),
+            nn.LayerNorm(d_model // 2),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(d_model // 2, 2)
@@ -787,10 +1261,16 @@ class TransformerDecoderModel(nn.Module):
         self._init_weights()
     
     def _init_weights(self):
-        """가중치 초기화"""
-        for p in self.parameters():
+        """가중치 초기화 - 더 안전한 초기화"""
+        for name, p in self.named_parameters():
             if p.dim() > 1:
-                nn.init.xavier_uniform_(p)
+                # 출력 레이어는 더 작은 범위로 초기화
+                if 'output_head' in name:
+                    nn.init.xavier_uniform_(p, gain=0.1)  # 작은 gain으로 안정성 향상
+                else:
+                    nn.init.xavier_uniform_(p)
+            elif 'bias' in name:
+                nn.init.constant_(p, 0.0)
     
     def generate_causal_mask(self, seq_len, device):
         """Causal mask 생성 (자기 자신 이후의 토큰을 보지 못하도록)"""
@@ -857,8 +1337,19 @@ class TransformerDecoderModel(nn.Module):
                           period_emb, zone_x_emb, zone_y_emb,
                           season_emb, competition_emb, venue_emb], dim=-1)  # [B, T, d_model]
         
+        # Embedding 범위 제한 (overflow 방지)
+        x_emb = torch.clamp(x_emb, min=-10.0, max=10.0)
+        
+        # NaN 체크 및 대체
+        if torch.isnan(x_emb).any() or torch.isinf(x_emb).any():
+            x_emb = torch.where(torch.isnan(x_emb) | torch.isinf(x_emb), 
+                               torch.zeros_like(x_emb), x_emb)
+        
         # 위치 인코딩
         x_emb = self.pos_encoder(x_emb)
+        
+        # 위치 인코딩 후 범위 제한
+        x_emb = torch.clamp(x_emb, min=-10.0, max=10.0)
         
         # Causal mask 생성
         # 각 위치 i에서 이전 위치들(0~i-1)과 자기 자신(i)을 볼 수 있도록
@@ -879,8 +1370,23 @@ class TransformerDecoderModel(nn.Module):
             memory_mask=None
         )  # [B, T, d_model]
         
+        # Transformer 출력 범위 제한
+        if torch.isnan(output).any() or torch.isinf(output).any():
+            output = torch.where(torch.isnan(output) | torch.isinf(output), 
+                                torch.zeros_like(output), output)
+        output = torch.clamp(output, min=-10.0, max=10.0)
+        
         # 출력 프로젝션
         output = self.output_head(output)  # [B, T, 2]
+        
+        # 중간 단계에서 NaN 체크
+        if torch.isnan(output).any() or torch.isinf(output).any():
+            # NaN이 발생하면 0으로 대체 (최소한 학습이 계속되도록)
+            output = torch.where(torch.isnan(output) | torch.isinf(output), 
+                                torch.zeros_like(output), output)
+        
+        # 출력 범위 제한 (NaN/Inf 방지) - 더 보수적으로
+        output = torch.clamp(output, min=-5.0, max=5.0)
         
         return output
 
@@ -915,10 +1421,45 @@ def train_epoch(model, dataloader, optimizer, device, grad_clip=1.0):
         venue_indices = batch['venue_indices'].to(device)  # [B]
         game_day_norms = batch['game_day_norms'].to(device)  # [B]
         
+        # 입력 데이터 검증 (더 강력하게)
+        if torch.isnan(numerical_features).any() or torch.isinf(numerical_features).any():
+            print(f"Warning: NaN/Inf in numerical_features. Skipping batch.")
+            continue
+        if torch.isnan(end_targets).any() or torch.isinf(end_targets).any():
+            print(f"Warning: NaN/Inf in end_targets. Skipping batch.")
+            continue
+        
+        # 입력 데이터 범위 제한 (overflow 방지)
+        numerical_features = torch.clamp(numerical_features, min=-100.0, max=100.0)
+        end_targets = torch.clamp(end_targets, min=-10.0, max=10.0)
+        
+        # 첫 번째 배치에서 입력 데이터 확인
+        if total_samples == 0:
+            print(f"First batch - numerical_features shape: {numerical_features.shape}, "
+                  f"min: {numerical_features.min().item():.4f}, max: {numerical_features.max().item():.4f}, "
+                  f"mean: {numerical_features.mean().item():.4f}, std: {numerical_features.std().item():.4f}")
+            print(f"First batch - end_targets shape: {end_targets.shape}, "
+                  f"min: {end_targets.min().item():.4f}, max: {end_targets.max().item():.4f}")
+        
         # Forward - Causal masking으로 각 위치에서 이전 정보 + 현재 위치의 end_x, end_y 제외한 정보를 봄
         outputs = model(numerical_features, type_result_indices, team_indices, player_indices, is_home_indices,
                        period_indices, zone_x_indices, zone_y_indices,
                        season_indices, competition_indices, venue_indices, game_day_norms, lengths, mask_current_end=True)  # [B, T, 2]
+        
+        # 모델 출력 NaN 체크
+        if torch.isnan(outputs).any() or torch.isinf(outputs).any():
+            print(f"ERROR: NaN/Inf in model outputs detected! Model is corrupted.")
+            # 모델 가중치 체크
+            nan_params = []
+            for name, param in model.named_parameters():
+                if torch.isnan(param).any() or torch.isinf(param).any():
+                    nan_params.append(name)
+            if nan_params:
+                print(f"  NaN/Inf found in {len(nan_params)} parameters. Model needs to be reinitialized.")
+                # 모델 재초기화
+                model.apply(model._init_weights)
+                print("  Model reinitialized.")
+            continue
         
         # 각 이벤트에서 해당 이벤트의 end_x, end_y 예측
         # Causal masking으로 각 위치 i에서:
@@ -931,22 +1472,46 @@ def train_epoch(model, dataloader, optimizer, device, grad_clip=1.0):
         loss_per_coord = smooth_l1_loss(preds, end_targets)  # [B, T, 2]
         loss_per_event = loss_per_coord.sum(dim=-1)  # [B, T] 각 이벤트의 loss
         
+        # Loss NaN 체크
+        if torch.isnan(loss_per_event).any():
+            print(f"Warning: NaN in loss_per_event. Skipping batch.")
+            continue
+        
         # 패딩된 부분 제외 (실제 시퀀스 길이만큼만)
         batch_samples = 0
         
-        # 마스크 생성 (벡터화)
+        # 마스크 생성 및 가중치 생성 (벡터화)
         B, T = loss_per_event.shape
         mask = torch.zeros(B, T, device=device)
+        weights = torch.ones(B, T, device=device)  # 기본 가중치
+        
         for b in range(B):
             seq_len = lengths[b].item()
             if seq_len > 0:
                 mask[b, :seq_len] = 1.0
                 batch_samples += seq_len
+                # 마지막 이벤트에 더 높은 가중치 (실제 예측 대상)
+                # 선형적으로 증가하는 가중치: 첫 이벤트 1.0, 마지막 이벤트 2.0
+                if seq_len > 1:
+                    weight_values = torch.linspace(1.0, 2.0, seq_len, device=device)
+                    weights[b, :seq_len] = weight_values
         
         if batch_samples > 0:
             optimizer.zero_grad()
-            # 마스킹된 평균 loss
-            total_loss_value = (loss_per_event * mask).sum() / batch_samples
+            # 가중치가 적용된 마스킹된 평균 loss
+            weighted_sum = (mask * weights).sum()
+            if weighted_sum > 0:
+                weighted_loss = (loss_per_event * mask * weights).sum() / weighted_sum
+            else:
+                # 가중치 합이 0인 경우 (이론적으로는 발생하지 않아야 함)
+                weighted_loss = (loss_per_event * mask).sum() / mask.sum()
+            total_loss_value = weighted_loss
+            
+            # NaN 체크
+            if torch.isnan(total_loss_value):
+                print(f"Warning: NaN loss detected. Skipping batch.")
+                continue
+                
             total_loss_value.backward()
             
             # Gradient Clipping
